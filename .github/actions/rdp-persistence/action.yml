@@ -1,0 +1,30 @@
+name: Windows RDP persistence
+description: Restore the newest RDP profile backup and upload periodic snapshots to GitHub Actions Artifacts.
+
+inputs:
+  mode:
+    description: 'restore or session'
+    required: true
+  token:
+    description: GitHub token with actions:read permission
+    required: true
+  profile-path:
+    description: Windows user profile directory
+    required: true
+    default: 'C:\Users\RDP'
+  artifact-prefix:
+    description: Prefix used to identify this workflow's backups
+    required: true
+    default: win11-rdp-backup
+  duration-minutes:
+    description: How long to keep the session active
+    required: false
+    default: '330'
+  interval-minutes:
+    description: Minutes between full profile snapshots
+    required: false
+    default: '40'
+
+runs:
+  using: node20
+  main: index.js
