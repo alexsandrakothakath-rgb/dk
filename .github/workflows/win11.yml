@@ -89,8 +89,9 @@ jobs:
 
       - name: Install persistence helper dependencies
         shell: pwsh
+        working-directory: .github/actions/rdp-persistence
         run: |
-          npm install --prefix .github/actions/rdp-persistence --omit=dev --no-audit --no-fund
+          npm install --omit=dev --no-audit --no-fund
 
       - name: Restore latest previous RDP backup
         uses: ./.github/actions/rdp-persistence
