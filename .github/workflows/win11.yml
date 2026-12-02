@@ -1,0 +1,149 @@
+name: win 11
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  secure-rdp:
+    runs-on: windows-2022
+    timeout-minutes: 350
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Configure secure RDP
+        shell: pwsh
+        run: |
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+            -Name 'fDenyTSConnections' -Value 0 -Force
+
+          # Keep Network Level Authentication and the normal RDP security layer enabled.
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name 'UserAuthentication' -Value 1 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name 'SecurityLayer' -Value 2 -Force
+
+          Get-NetFirewallRule -DisplayName 'RDP over Tailscale' -ErrorAction SilentlyContinue |
+            Remove-NetFirewallRule
+
+          # Only accept RDP connections from Tailscale's CGNAT address range.
+          New-NetFirewallRule -DisplayName 'RDP over Tailscale' `
+            -Direction Inbound -Action Allow -Protocol TCP -LocalPort 3389 `
+            -RemoteAddress '100.64.0.0/10' | Out-Null
+
+          Set-Service -Name TermService -StartupType Manual
+          Start-Service -Name TermService
+
+      - name: Create RDP account and Windows profile
+        shell: pwsh
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
+            throw 'Create the repository secret RDP_PASSWORD before running this workflow.'
+          }
+
+          $securePass = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
+          $user = Get-LocalUser -Name 'RDP' -ErrorAction SilentlyContinue
+
+          if (-not $user) {
+            New-LocalUser -Name 'RDP' -Password $securePass `
+              -AccountNeverExpires -PasswordNeverExpires | Out-Null
+          } else {
+            Set-LocalUser -Name 'RDP' -Password $securePass -PasswordNeverExpires $true
+          }
+
+          foreach ($group in @('Administrators', 'Remote Desktop Users')) {
+            $members = Get-LocalGroupMember -Group $group -ErrorAction SilentlyContinue
+            if (-not ($members | Where-Object { $_.Name -match '\\RDP$' })) {
+              Add-LocalGroupMember -Group $group -Member 'RDP'
+            }
+          }
+
+          # Create the real Windows profile before restoring its files.
+          $sid = (Get-LocalUser -Name 'RDP').SID.Value
+          $native = @'
+          using System;
+          using System.Text;
+          using System.Runtime.InteropServices;
+          public static class ProfileCreator {
+            [DllImport("userenv.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+            public static extern int CreateProfile(
+              string sid, string username, StringBuilder path, uint pathLength);
+          }
+          '@
+          Add-Type -TypeDefinition $native
+          $profilePath = New-Object System.Text.StringBuilder 260
+          $hr = [ProfileCreator]::CreateProfile($sid, 'RDP', $profilePath, 260)
+
+          if ($hr -ne 0 -and -not (Test-Path 'C:\Users\RDP')) {
+            throw "Windows profile creation failed (HRESULT: $hr)."
+          }
+
+          New-Item -ItemType Directory -Path 'C:\Users\RDP' -Force | Out-Null
+
+      - name: Install persistence helper dependencies
+        shell: pwsh
+        run: |
+          npm install --prefix .github/actions/rdp-persistence --omit=dev --no-audit --no-fund
+
+      - name: Restore latest previous RDP backup
+        uses: ./.github/actions/rdp-persistence
+        with:
+          mode: restore
+          token: ${{ github.token }}
+          profile-path: C:\Users\RDP
+          artifact-prefix: win11-rdp-backup
+
+      - name: Install Tailscale
+        shell: pwsh
+        run: |
+          $installer = Join-Path $env:TEMP 'tailscale-setup.msi'
+          Invoke-WebRequest `
+            -Uri 'https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi' `
+            -OutFile $installer
+          Start-Process msiexec.exe -ArgumentList @('/i', $installer, '/quiet', '/norestart') -Wait
+          Remove-Item $installer -Force
+
+      - name: Connect Tailscale
+        shell: pwsh
+        env:
+          TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:TAILSCALE_AUTHKEY)) {
+            throw 'Create the repository secret TAILSCALE_AUTHKEY before running this workflow.'
+          }
+
+          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          & $ts up "--authkey=$env:TAILSCALE_AUTHKEY" `
+            "--hostname=gh-rdp-$env:GITHUB_RUN_ID" --unattended
+
+          $ip = $null
+          for ($i = 0; $i -lt 24 -and -not $ip; $i++) {
+            Start-Sleep -Seconds 5
+            $ip = (& $ts ip -4 2>$null | Select-Object -First 1).Trim()
+          }
+
+          if (-not $ip) {
+            throw 'Tailscale did not assign an IPv4 address.'
+          }
+
+          "TAILSCALE_IP=$ip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "RDP address: $ip"
+          Write-Host 'Username: RDP'
+          Write-Host 'Password: use the value stored in repository secret RDP_PASSWORD'
+
+      - name: Keep RDP available and create periodic backups
+        uses: ./.github/actions/rdp-persistence
+        with:
+          mode: session
+          token: ${{ github.token }}
+          profile-path: C:\Users\RDP
+          artifact-prefix: win11-rdp-backup
+          duration-minutes: '330'
+          interval-minutes: '40'
