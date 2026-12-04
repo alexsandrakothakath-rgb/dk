@@ -4,7 +4,7 @@
   "private": true,
   "description": "Restore and snapshot a Windows user profile using GitHub Actions Artifacts",
   "dependencies": {
-    "@actions/artifact": "^2.2.2",
+    "@actions/artifact": "2.2.2",
     "@actions/core": "^1.11.1",
     "@actions/github": "^6.0.1"
   }
