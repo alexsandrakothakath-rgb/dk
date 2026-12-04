@@ -129,10 +129,12 @@ async function uploadSnapshot(profile, prefix, label) {
   const name = `${prefix}-${runId}-${label}-${stamp}`;
 
   core.info(`Uploading ${files.length} profile files as ${name}...`);
-  const result = await client.uploadArtifact(name, files, {
+  // @actions/artifact v2 expects rootDirectory as the third argument.
+  // Passing the options object here made the library treat it as a path,
+  // producing: "The provided rootDirectory [object Object] does not exist".
+  const result = await client.uploadArtifact(name, files, profile, {
     retentionDays: 30,
-    compressionLevel: 1,
-    rootDirectory: profile
+    compressionLevel: 1
   });
 
   core.info(`Backup uploaded. Artifact ID: ${result.id}; size: ${result.size} bytes.`);
@@ -151,10 +153,11 @@ async function session() {
   const endAt = started + duration * 60 * 1000;
   let snapshotNumber = 0;
 
-  while (Date.now() + interval * 60 * 1000 < endAt) {
-    const waitMs = Math.min(interval * 60 * 1000, endAt - Date.now());
-    await sleep(waitMs);
+  let nextSnapshotAt = started + interval * 60 * 1000;
 
+  while (nextSnapshotAt < endAt) {
+    const waitMs = Math.max(0, nextSnapshotAt - Date.now());
+    if (waitMs > 0) await sleep(waitMs);
     if (Date.now() >= endAt) break;
 
     snapshotNumber++;
@@ -163,6 +166,8 @@ async function session() {
     } catch (err) {
       core.warning(`Periodic backup failed: ${err.stack || err.message}`);
     }
+
+    nextSnapshotAt += interval * 60 * 1000;
   }
 
   core.info('Session window finished; uploading the final profile snapshot.');
